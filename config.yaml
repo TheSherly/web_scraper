@@ -1,0 +1,36 @@
+# Configuração do FAPEC Exam PDF Scraper
+
+organizador_exato: "FAPEC"
+ano_minimo: 2018
+
+keywords_cargo:
+  - "tecnologia da informação"
+  - "informática"
+  - "analista de ti"
+  - "técnico em ti"
+  - "técnico de ti"
+  - "desenvolvimento de software"
+  - "redes"
+  - "suporte"
+
+delay_entre_requisicoes_seg:
+  - 1.5
+  - 3.5
+
+pci_urls:
+  - "https://www.pciconcursos.com.br/provas/fapec"
+  - "https://www.pciconcursos.com.br/provas/ufms"
+
+fapec_portal_url: "https://fundacaofapec.org.br/concurso/id/200/?concurso.html"
+fapec_gestor_url: "https://portal.concurso.fundacaofapec.org.br/edital"
+ufgd_cpta_urls:
+  - "https://www.ufgd.edu.br/vestibular/tecnico-administrativo-em-educacao-cpta/cpta-2024"
+
+data_dir: "data"
+db_path: "data/state.db"
+downloads_dir: "data/downloads"
+manifest_path: "data/downloads/manifest.json"
+browser_profile_dir: "browser_profile"
+
+http_timeout_seg: 30.0
+playwright_timeout_ms: 30000

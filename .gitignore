@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+browser_profile/
+data/
+downloads/
+state.db
+*.egg-info/
+dist/
+build/
+projeto_scraper.md
