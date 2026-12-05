@@ -6,8 +6,10 @@ import html as html_lib
 import logging
 import random
 import re
+import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Optional
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -313,6 +315,15 @@ def parse_fapec_concursos_list(html: str, base_url: str) -> list[dict[str, Any]]
         else:
             title = text
 
+        # Remove metadados de rodapé dos cards ("Modalidade: ... Situação: ... Início: DD/MM/AAAA")
+        # para não sobrescrever o ano real do concurso com datas de migração/publicação do portal.
+        title = re.split(
+            r"\b(?:Modalidade|Situa[çc][ãa]o|In[íi]cio|Fim)\s*:",
+            title,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0].strip() or title
+
         if full_url in seen_urls:
             continue
 
@@ -536,12 +547,7 @@ class FapecPortalDiscovery:
     ) -> None:
         self.config = config
         self._external_client = client is not None
-        self.client = client or httpx.Client(
-            http2=True,
-            timeout=httpx.Timeout(config.http_timeout_seg),
-            headers=DEFAULT_HEADERS,
-            follow_redirects=True,
-        )
+        self.client = client or self._create_http_client()
 
     def close(self) -> None:
         if not self._external_client:
@@ -553,8 +559,19 @@ class FapecPortalDiscovery:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
 
-    def _sleep_politely(self) -> None:
+    def _create_http_client(self) -> httpx.Client:
+        return httpx.Client(
+            http2=True,
+            timeout=httpx.Timeout(self.config.http_timeout_seg),
+            headers=DEFAULT_HEADERS,
+            follow_redirects=True,
+        )
+
+    def _sleep_politely(self, cap_seconds: Optional[float] = None) -> None:
         low, high = self.config.delay_entre_requisicoes_seg
+        if cap_seconds is not None:
+            low = min(low, cap_seconds * 0.5)
+            high = min(high, cap_seconds)
         if high > 0:
             time.sleep(random.uniform(low, high))
 
@@ -564,8 +581,9 @@ class FapecPortalDiscovery:
         wait=wait_exponential(multiplier=1.5, min=2, max=15),
         reraise=True,
     )
-    def _fetch_html(self, url: str) -> str:
-        response = self.client.get(url)
+    def _fetch_html(self, url: str, client: Optional[httpx.Client] = None) -> str:
+        active_client = client or self.client
+        response = active_client.get(url)
         if response.status_code in (429, 500, 502, 503, 504):
             raise RetryableFapecError(f"HTTP {response.status_code} ao acessar {url}")
         response.raise_for_status()
@@ -590,7 +608,7 @@ class FapecPortalDiscovery:
                 continue
 
             if visited:
-                self._sleep_politely()
+                self._sleep_politely(cap_seconds=0.35)
 
             logger.info("Consultando listagem FAPEC: %s", current_url)
             try:
@@ -676,24 +694,77 @@ class FapecPortalDiscovery:
         if max_contests is not None:
             contests_list = contests_list[:max_contests]
 
+        total_contests = len(contests_list)
         logger.info(
             "Inspecionando %d páginas de concursos/editais oficiais da FAPEC...",
-            len(contests_list),
+            total_contests,
         )
-        for idx, contest in enumerate(contests_list):
-            if idx > 0:
-                self._sleep_politely()
+
+        def _collect_from_contest(
+            contest: dict[str, Any],
+            client: httpx.Client,
+        ) -> list[ExamItem]:
             try:
-                html = self._fetch_html(contest["url"])
+                html = self._fetch_html(contest["url"], client=client)
             except Exception as exc:
                 logger.warning("Falha ao carregar edital %s: %s", contest["url"], exc)
-                continue
+                return []
 
             items = parse_fapec_concurso_page(html, contest["url"], contest)
-            for item in items:
-                if not item.matches_scope(self.config, all_areas=all_areas):
-                    continue
-                filtered_by_id.setdefault(item.exam_id, item)
+            return [
+                item
+                for item in items
+                if item.matches_scope(self.config, all_areas=all_areas)
+            ]
+
+        def _log_progress(done: int) -> None:
+            if done == total_contests or done % 10 == 0:
+                logger.info(
+                    "Progresso FAPEC: %d/%d páginas inspecionadas (%d provas elegíveis).",
+                    done,
+                    total_contests,
+                    len(filtered_by_id),
+                )
+
+        if self._external_client is not None or total_contests <= 1:
+            for idx, contest in enumerate(contests_list, start=1):
+                if idx > 1:
+                    self._sleep_politely(cap_seconds=0.25)
+                for item in _collect_from_contest(contest, self.client):
+                    filtered_by_id.setdefault(item.exam_id, item)
+                _log_progress(idx)
+        else:
+            thread_local = threading.local()
+            thread_clients: list[httpx.Client] = []
+            clients_lock = threading.Lock()
+
+            def _worker(contest: dict[str, Any]) -> list[ExamItem]:
+                local_client = getattr(thread_local, "client", None)
+                if local_client is None:
+                    local_client = self._create_http_client()
+                    thread_local.client = local_client
+                    with clients_lock:
+                        thread_clients.append(local_client)
+                return _collect_from_contest(contest, local_client)
+
+            max_workers = min(4, total_contests)
+            executor = ThreadPoolExecutor(max_workers=max_workers)
+            interrupted = False
+            try:
+                futures = [executor.submit(_worker, contest) for contest in contests_list]
+                for done, future in enumerate(as_completed(futures), start=1):
+                    for item in future.result():
+                        filtered_by_id.setdefault(item.exam_id, item)
+                    _log_progress(done)
+            except BaseException:
+                interrupted = True
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise
+            finally:
+                if not interrupted:
+                    executor.shutdown(wait=True)
+                for local_client in thread_clients:
+                    local_client.close()
 
         for item in self._discover_ufgd_cpta(all_areas=all_areas):
             filtered_by_id.setdefault(item.exam_id, item)

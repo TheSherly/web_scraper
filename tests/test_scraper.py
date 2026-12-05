@@ -484,3 +484,55 @@ def test_cli_flags() -> None:
     assert args.source == "pci"
     assert args.limit == 5
     assert args.clear_failed is True
+
+
+def test_fapec_list_strips_card_metadata_and_skips_old_contests() -> None:
+    list_html = """
+    <html><body>
+      <div class="card">
+        Prefeitura Municipal de Ladário/MS 2015 Modalidade: Concurso Situação: Homologado Início: 03/06/2024 Fim: 04/06/2024
+        <a href="https://fundacaofapec.org.br/concurso/visualizar/id/1179/?prefeitura-2015.html">Saiba mais</a>
+      </div>
+      <div class="card">
+        Concurso Público MPMS 2024 Modalidade: Concurso Situação: Homologado Início: 01/02/2025 Fim: 02/02/2025
+        <a href="https://fundacaofapec.org.br/concurso/visualizar/id/1500/?mpms-2024.html">Saiba mais</a>
+      </div>
+    </body></html>
+    """
+    contests = parse_fapec_concursos_list(
+        list_html, "https://fundacaofapec.org.br/concurso/id/200/?concurso.html"
+    )
+    assert [c["ano"] for c in contests] == [2015, 2024]
+
+    requested_urls: list[str] = []
+    detail_html = """
+    <html><body>
+      <h1>Concurso Público MPMS 2024</h1>
+      <a href="/uploads/edital/1/prova_direito.pdf">Caderno de Prova - Direito</a>
+      <a href="/uploads/edital/1/gabarito_definitivo.pdf">Gabarito Definitivo</a>
+    </body></html>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if "concurso/id/200" in url:
+            return httpx.Response(200, text=list_html)
+        if "id/1500" in url:
+            return httpx.Response(200, text=detail_html)
+        return httpx.Response(404)
+
+    config = ScraperConfig(
+        ano_minimo=2018,
+        fapec_portal_url="https://fundacaofapec.org.br/concurso/id/200/?concurso.html",
+        fapec_gestor_url="",
+        ufgd_cpta_urls=[],
+        delay_entre_requisicoes_seg=(0.0, 0.0),
+    )
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with FapecPortalDiscovery(config, client=client) as discovery:
+        items = discovery.discover(all_areas=True)
+
+    assert len(items) == 1
+    assert items[0].exam_id == "2024_mpms_direito"
+    assert all("id/1179" not in url for url in requested_urls)
